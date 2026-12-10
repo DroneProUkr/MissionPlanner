@@ -44,6 +44,15 @@ public sealed class SyntheticView : IFrameSource, IDisposable
 
     public int Height { get; set; }
 
+    /// <summary>
+    /// Minimum time between Draw/Read for this view. Zero = every scene tick (up to 60 fps).
+    /// The HUD stream sets this to 1/Fps so a 30 fps export does not force a full 1080p
+    /// render+readback sixty times a second while the on-screen chase view stays at 60.
+    /// </summary>
+    public TimeSpan MinFrameInterval { get; set; }
+
+    internal long LastDrawTicks;
+
     /// <summary>First person: how far below the middle the horizon sits (the HUD draws it 8·scale px low).</summary>
     public float CentreDownFraction { get; set; }
 
@@ -166,6 +175,8 @@ public sealed partial class SyntheticScene
     private readonly Stopwatch _clock = Stopwatch.StartNew();
     private Thread? _thread;
     private volatile bool _stop;
+    /// <summary>Consecutive Run() crashes; reset after a successful GL start. Caps restart backoff.</summary>
+    private int _crashBackoff;
 
     public SyntheticScene(TerrainSource terrain, BuildingLayer? buildings = null)
     {
@@ -335,6 +346,7 @@ public sealed partial class SyntheticScene
             renderer = new SceneRenderer(gl.Gl);
             Renderer = gl.Description;
             Error = null;
+            _crashBackoff = 0;
             Log.Info("3D view: " + Renderer);
             StateChanged?.Invoke(this, EventArgs.Empty);
 
@@ -405,6 +417,41 @@ public sealed partial class SyntheticScene
             gl?.Dispose();
             if (fineTimer)
                 TimeEndPeriod(1);
+
+            // Views outlive a crashed Run(); without a restart the stream keeps publishing the
+            // last BGRA forever (HudStreamPump ignores a dead TryRead). Back off so a hard GL
+            // failure cannot spin the CPU. Sleep before Start so two Runs never share a GL context.
+            bool restart;
+            int backoff;
+            lock (_gate)
+            {
+                if (_thread == null && !_stop && _views.Count > 0)
+                {
+                    _crashBackoff = Math.Min(_crashBackoff + 1, 4);
+                    backoff = _crashBackoff;
+                    restart = true;
+                }
+                else
+                {
+                    backoff = 0;
+                    restart = false;
+                }
+            }
+
+            if (restart)
+            {
+                var delayMs = 500 << (backoff - 1);
+                Log.Warn($"3D view: restarting in {delayMs} ms (backoff {backoff})");
+                Thread.Sleep(delayMs);
+                lock (_gate)
+                {
+                    if (!_stop && _views.Count > 0 && _thread == null)
+                    {
+                        _thread = new Thread(Run) { IsBackground = true, Name = "3d-view" };
+                        _thread.Start();
+                    }
+                }
+            }
         }
     }
 
@@ -464,6 +511,14 @@ public sealed partial class SyntheticScene
             var h = Math.Min(view.Height, MaxHeight);
             if (w < 16 || h < 16)
                 continue;
+            // Stream export often wants 30 fps while the scene ticks at 60 — skip Draw/Read.
+            if (view.MinFrameInterval > TimeSpan.Zero && view.LastDrawTicks != 0)
+            {
+                var since = Stopwatch.GetElapsedTime(view.LastDrawTicks);
+                if (since < view.MinFrameInterval)
+                    continue;
+            }
+
             if (view.Target == null || view.Target.Width != w || view.Target.Height != h)
             {
                 view.Target?.Dispose();
@@ -514,6 +569,7 @@ public sealed partial class SyntheticScene
             // the credits the data on screen requires: Cesium / Google, or the map imagery draped on the
             // terrain plus the OpenStreetMap buildings when any are drawn
             var credit = cesium?.Attribution ?? SyntheticView.JoinCredits(SyntheticView.ImageryCredit(Imagery()), drawn > 0 ? Buildings?.Source.Attribution : null);
+            view.LastDrawTicks = Stopwatch.GetTimestamp();
             if (view.Target.Read())
                 view.Publish(view.Target.Pixels, w, h, (p.Roll, p.Pitch, p.Yaw), tilt, credit);
             else
