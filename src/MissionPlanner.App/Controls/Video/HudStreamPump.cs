@@ -141,11 +141,11 @@ public sealed class HudStreamPump
 
         var fresh = false;
         _directCopied = false;
-        // SHM + no OSD: skip Avalonia Render/CopyPixels — publish the source BGRA as-is.
-        var directShm = s.UsesShm && !s.ShowOsd && source != null;
+        // SHM without OSD from the 3D view: its BGRA already has the stream's size, no Avalonia render needed
+        var direct = s.UsesShm && !s.ShowOsd && source is SyntheticView;
         if (source != null)
         {
-            fresh = source.Frames.TryRead(ref _sequence, directShm ? _directReader : _reader);
+            fresh = source.Frames.TryRead(ref _sequence, direct ? _directReader : _reader);
             if (fresh)
                 _lastFreshTicks = Stopwatch.GetTimestamp();
             _hud.VideoFrame = _frame;
@@ -157,29 +157,32 @@ public sealed class HudStreamPump
             _hud.AttitudeOverride = null;
         }
 
-        if (source != null && _lastFreshTicks != 0
-            && Stopwatch.GetElapsedTime(_lastFreshTicks) > SourceStall)
+        // An SHM reader (VOT_C) takes every new seq as a new picture and watches seq to find a dead writer:
+        // publish only what the source delivered, nothing once it has stalled. Encoders (RTSP, UDP,
+        // recording) keep showing the last picture with the OSD going on over it.
+        if (s.UsesShm && source != null)
         {
-            if (_lastStallLogTicks == 0
-                || Stopwatch.GetElapsedTime(_lastStallLogTicks) > TimeSpan.FromSeconds(2))
+            if (_lastFreshTicks == 0)
+                return;
+            if (Stopwatch.GetElapsedTime(_lastFreshTicks) > SourceStall)
             {
-                _lastStallLogTicks = Stopwatch.GetTimestamp();
-                Log.Warn("stream source stalled (>500 ms without a new frame); not pushing (SHM seq will stop)");
+                if (_lastStallLogTicks == 0
+                    || Stopwatch.GetElapsedTime(_lastStallLogTicks) > TimeSpan.FromSeconds(2))
+                {
+                    _lastStallLogTicks = Stopwatch.GetTimestamp();
+                    Log.Warn("stream source stalled (>500 ms without a new frame); not pushing (SHM seq will stop)");
+                }
+
+                return;
             }
 
-            return;
-        }
-
-        // Never had a source frame yet — nothing to publish (keep SHM seq still).
-        if (source != null && _lastFreshTicks == 0)
-            return;
-
-        // SHM without OSD: only publish when we actually got a new frame (no stale-as-new).
-        if (directShm)
-        {
-            if (fresh && _directCopied)
+            if (!fresh && !s.ShowOsd)
+                return;
+            if (_directCopied)
+            {
                 _streaming.Push(_pixels);
-            return;
+                return;
+            }
         }
 
         if (_target == null || _target.PixelSize.Width != w || _target.PixelSize.Height != h)
@@ -228,11 +231,18 @@ public sealed class HudStreamPump
             Marshal.Copy(pixels, y * stride, fb.Address + y * fb.RowBytes, row);
     }
 
-    /// <summary>Exact-size BGRA into <see cref="_pixels"/> for the SHM direct path.</summary>
+    /// <summary>
+    /// The 3D view's BGRA straight into <see cref="_pixels"/> for the SHM direct path; a frame of another
+    /// size goes to <see cref="_frame"/> instead, for the HUD to scale to the stream.
+    /// </summary>
     private void CopyDirect(byte[] pixels, int width, int height, int stride)
     {
         if (_streaming.Active is not { } s || width != s.Width || height != s.Height || stride < width * 4)
+        {
+            CopyFrame(pixels, width, height, stride);
             return;
+        }
+
         var dstStride = width * 4;
         if (stride == dstStride)
         {
